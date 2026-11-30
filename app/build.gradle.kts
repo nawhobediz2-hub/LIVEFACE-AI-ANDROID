@@ -1,3 +1,6 @@
+import java.net.URL
+import java.io.InputStream
+
 plugins {
 id("com.android.application")
 id("org.jetbrains.kotlin.android")
@@ -51,9 +54,9 @@ doLast {
     if (!modelFile.exists()) {
         modelFile.parentFile.mkdirs()
 
-        java.net.URL(
+        URL(
             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-        ).openStream().use { input ->
+        ).openStream().use { input: InputStream ->
             modelFile.outputStream().use { output ->
                 input.copyTo(output)
             }
