@@ -15,6 +15,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -28,43 +29,50 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var faceDetector: FaceDetector
 
+    private var referenceFaceReady = false
+
     private val photoPicker =
-    registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
 
-        if (uri == null) {
-            findViewById<TextView>(R.id.photoStatus).text =
-                "No photo selected"
-            return@registerForActivityResult
-        }
+            if (uri == null) {
+                findViewById<TextView>(R.id.photoStatus).text =
+                    "No photo selected"
+                return@registerForActivityResult
+            }
 
-        val status = findViewById<TextView>(R.id.photoStatus)
-        status.text = "Analyzing reference photo..."
+            val status = findViewById<TextView>(R.id.photoStatus)
+            status.text = "Analyzing reference face..."
 
-        try {
-            val image = InputImage.fromFilePath(this, uri)
+            try {
+                val image = InputImage.fromFilePath(this, uri)
 
-            faceDetector.process(image)
-                .addOnSuccessListener { faces ->
-                    status.text = if (faces.isEmpty()) {
-                        "No face found. Choose another photo."
-                    } else {
-                        "Reference photo ready: ${faces.size} face(s) detected."
+                faceDetector.process(image)
+                    .addOnSuccessListener { faces ->
+                        referenceFaceReady = faces.isNotEmpty()
+
+                        status.text = if (faces.isEmpty()) {
+                            "No face found. Choose another photo."
+                        } else {
+                            "Reference face ready. ${faces.size} face(s) detected."
+                        }
                     }
-                }
-                .addOnFailureListener { error ->
-                    status.text =
-                        "Photo analysis failed: ${error.localizedMessage}"
-                }
+                    .addOnFailureListener { error ->
+                        referenceFaceReady = false
+                        status.text =
+                            "Photo analysis failed: ${error.localizedMessage}"
+                    }
 
-        } catch (error: Exception) {
-            status.text =
-                "Cannot open photo: ${error.localizedMessage}"
+            } catch (error: Exception) {
+                referenceFaceReady = false
+                status.text =
+                    "Cannot open photo: ${error.localizedMessage}"
+            }
         }
-    }
-        
 
     private val cameraPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
             if (granted) startCamera()
             else faceStatus.text = "Camera permission required."
         }
@@ -75,10 +83,19 @@ class MainActivity : AppCompatActivity() {
 
         previewView = findViewById(R.id.previewView)
         faceStatus = findViewById(R.id.faceStatus)
+
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setPerformanceMode(
+                FaceDetectorOptions.PERFORMANCE_MODE_FAST
+            )
+            .setLandmarkMode(
+                FaceDetectorOptions.LANDMARK_MODE_ALL
+            )
+            .setClassificationMode(
+                FaceDetectorOptions.CLASSIFICATION_MODE_ALL
+            )
             .enableTracking()
             .build()
 
@@ -131,21 +148,25 @@ class MainActivity : AppCompatActivity() {
                 )
                 .build()
 
-            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                detectFaces(imageProxy)
+            analysis.setAnalyzer(cameraExecutor) { proxy ->
+                detectFaces(proxy)
             }
 
             try {
                 provider.unbindAll()
+
                 provider.bindToLifecycle(
                     this,
                     CameraSelector.DEFAULT_FRONT_CAMERA,
                     preview,
                     analysis
                 )
-                faceStatus.text = "Face detector starting..."
-            } catch (e: Exception) {
-                faceStatus.text = "Camera error: ${e.localizedMessage}"
+
+                faceStatus.text = "Starting facial analysis..."
+
+            } catch (error: Exception) {
+                faceStatus.text =
+                    "Camera error: ${error.localizedMessage}"
             }
 
         }, ContextCompat.getMainExecutor(this))
@@ -167,20 +188,17 @@ class MainActivity : AppCompatActivity() {
         faceDetector.process(input)
             .addOnSuccessListener { faces ->
                 runOnUiThread {
-                    faceStatus.text = if (faces.isEmpty()) {
-                        "No face detected. Position your face in the camera."
+                    if (faces.isEmpty()) {
+                        faceStatus.text = "No face detected."
                     } else {
-                        val face = faces.first()
-                        "Detected ${faces.size} face(s) • " +
-                            "Face size: ${face.boundingBox.width()} × " +
-                            "${face.boundingBox.height()} • Tracking: " +
-                            "${face.trackingId ?: "Active"}"
+                        faceStatus.text = buildFaceReport(faces.first())
                     }
                 }
             }
-            .addOnFailureListener {
+            .addOnFailureListener { error ->
                 runOnUiThread {
-                    faceStatus.text = "Detection error: ${it.localizedMessage}"
+                    faceStatus.text =
+                        "Detection error: ${error.localizedMessage}"
                 }
             }
             .addOnCompleteListener {
@@ -188,9 +206,52 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    private fun buildFaceReport(face: Face): String {
+        val smile = face.smilingProbability
+            ?.let { "${(it * 100).toInt()}%" } ?: "Unavailable"
+
+        val leftEye = face.leftEyeOpenProbability
+            ?.let { "${(it * 100).toInt()}%" } ?: "Unavailable"
+
+        val rightEye = face.rightEyeOpenProbability
+            ?.let { "${(it * 100).toInt()}%" } ?: "Unavailable"
+
+        val yaw = face.headEulerAngleY.toInt()
+        val pitch = face.headEulerAngleX.toInt()
+        val roll = face.headEulerAngleZ.toInt()
+
+        val referenceStatus = if (referenceFaceReady) {
+            "Reference photo loaded"
+        } else {
+            "No reference photo loaded"
+        }
+
+        return """
+            LIVE FACE TRACKING
+
+            $referenceStatus
+
+            Smile: $smile
+            Left eye open: $leftEye
+            Right eye open: $rightEye
+
+            Head left/right: ${yaw}°
+            Head up/down: ${pitch}°
+            Head tilt: ${roll}°
+
+            Tracking ID: ${face.trackingId ?: "Active"}
+        """.trimIndent()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        if (::faceDetector.isInitialized) faceDetector.close()
-        if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
+
+        if (::faceDetector.isInitialized) {
+            faceDetector.close()
+        }
+
+        if (::cameraExecutor.isInitialized) {
+            cameraExecutor.shutdown()
+        }
     }
 }
