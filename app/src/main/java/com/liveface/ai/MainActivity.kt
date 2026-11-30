@@ -30,6 +30,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var faceStatus: TextView
+    private lateinit var faceSwapOverlay: FaceSwapOverlayView
     private lateinit var cameraExecutor: ExecutorService
 
     private var faceLandmarker: FaceLandmarker? = null
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity() {
             status.text = "Extracting reference facial landmarks..."
 
             cameraExecutor.execute {
+
                 var bitmap: Bitmap? = null
                 var mpImage: MPImage? = null
 
@@ -96,7 +98,6 @@ class MainActivity : AppCompatActivity() {
                     mpImage = BitmapImageBuilder(bitmap).build()
 
                     val result = landmarker.detect(mpImage)
-
                     val faces = result.faceLandmarks()
 
                     if (faces.isEmpty()) {
@@ -107,31 +108,39 @@ class MainActivity : AppCompatActivity() {
                         Pair(it.x(), it.y())
                     }
 
-                    val oldBitmap = referenceBitmap
-
-                    referenceBitmap = bitmap
-                    referencePoints = points
-                    referenceFaceReady = true
-
-                    if (oldBitmap != null && oldBitmap !== bitmap) {
-                        oldBitmap.recycle()
-                    }
-
+                    val newBitmap = bitmap
                     bitmap = null
 
                     runOnUiThread {
+
+                        val oldBitmap = referenceBitmap
+
+                        referenceBitmap = newBitmap
+                        referencePoints = points
+                        referenceFaceReady = true
+
+                        faceSwapOverlay.setReference(
+                            newBitmap,
+                            points
+                        )
+
+                        oldBitmap?.let {
+                            if (it !== newBitmap) it.recycle()
+                        }
+
                         status.text =
-                            "Reference face ready. " +
-                            "${points.size} facial landmarks stored."
+                            "Reference face ready. ${points.size} landmarks stored."
                     }
 
                 } catch (error: Exception) {
 
                     bitmap?.recycle()
-                    referenceFaceReady = false
-                    referencePoints = emptyList()
 
                     runOnUiThread {
+                        referenceFaceReady = false
+                        referencePoints = emptyList()
+                        faceSwapOverlay.clearLiveFace()
+
                         status.text =
                             "Reference analysis failed: " +
                             error.localizedMessage
@@ -161,6 +170,7 @@ class MainActivity : AppCompatActivity() {
 
         previewView = findViewById(R.id.previewView)
         faceStatus = findViewById(R.id.faceStatus)
+        faceSwapOverlay = findViewById(R.id.faceSwapOverlay)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
 
@@ -234,8 +244,7 @@ class MainActivity : AppCompatActivity() {
             referenceLandmarker =
                 FaceLandmarker.createFromOptions(this, referenceOptions)
 
-            faceStatus.text =
-                "Live and reference face engines ready."
+            faceStatus.text = "Live and reference face engines ready."
 
         } catch (error: Exception) {
 
@@ -309,10 +318,39 @@ class MainActivity : AppCompatActivity() {
                 Bitmap.Config.ARGB_8888
             )
 
-            val buffer = proxy.planes[0].buffer
-            buffer.rewind()
+            val plane = proxy.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
 
-            sourceBitmap.copyPixelsFromBuffer(buffer)
+            val pixels = IntArray(proxy.width * proxy.height)
+
+            for (y in 0 until proxy.height) {
+                for (x in 0 until proxy.width) {
+
+                    val index = y * rowStride + x * pixelStride
+
+                    val r = buffer.get(index).toInt() and 0xFF
+                    val g = buffer.get(index + 1).toInt() and 0xFF
+                    val b = buffer.get(index + 2).toInt() and 0xFF
+                    val a = buffer.get(index + 3).toInt() and 0xFF
+
+                    pixels[y * proxy.width + x] =
+                        (a shl 24) or
+                        (r shl 16) or
+                        (g shl 8) or b
+                }
+            }
+
+            sourceBitmap.setPixels(
+                pixels,
+                0,
+                proxy.width,
+                0,
+                0,
+                proxy.width,
+                proxy.height
+            )
 
             val matrix = Matrix().apply {
                 postRotate(
@@ -346,12 +384,17 @@ class MainActivity : AppCompatActivity() {
             if (faces.isEmpty()) {
 
                 runOnUiThread {
+                    faceSwapOverlay.clearLiveFace()
                     faceStatus.text = "No live face detected."
                 }
 
             } else {
 
-                val landmarkCount = faces.first().size
+                val livePoints = faces.first().map {
+                    Pair(it.x(), it.y())
+                }
+
+                val landmarkCount = livePoints.size
 
                 val blendshapes =
                     result.faceBlendshapes().orElse(emptyList())
@@ -367,19 +410,24 @@ class MainActivity : AppCompatActivity() {
                     "${(it * 100).toInt()}%"
                 } ?: "Unavailable"
 
-                val referenceStatus =
-                    if (referenceFaceReady) {
-                        "Reference face: ${referencePoints.size} points stored"
-                    } else {
-                        "Choose a reference photo"
-                    }
-
                 runOnUiThread {
+
+                    if (referenceFaceReady) {
+
+                        faceSwapOverlay.updateLiveFace(
+                            livePoints,
+                            rotatedBitmap.width,
+                            rotatedBitmap.height
+                        )
+
+                    } else {
+                        faceSwapOverlay.clearLiveFace()
+                    }
 
                     faceStatus.text = """
                         LIVE FACE TRACKING
 
-                        $referenceStatus
+                        Reference face: ${if (referenceFaceReady) "Ready" else "Not selected"}
 
                         Live landmarks: $landmarkCount
 
@@ -387,7 +435,7 @@ class MainActivity : AppCompatActivity() {
 
                         Mouth opening: $jawText
 
-                        Face transformation data: Available
+                        Face overlay: ${if (referenceFaceReady) "Connected" else "Waiting for photo"}
                     """.trimIndent()
                 }
             }
