@@ -29,11 +29,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var faceDetector: FaceDetector
 
     private val photoPicker =
-        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-            findViewById<TextView>(R.id.photoStatus).text =
-                if (uri != null) "Reference photo selected (face swap not active yet)"
-                else "No photo selected"
-        }
+    registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        findViewById<TextView>(R.id.photoStatus).text =
+            if (uri != null) "Reference photo selected"
+            else "No photo selected"
+    }
+        
 
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
