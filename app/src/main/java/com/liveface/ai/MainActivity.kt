@@ -46,7 +46,7 @@ class MainActivity : AppCompatActivity() {
 
     private val photoPicker =
         registerForActivityResult(
-            ActivityResultContracts.GetContent()
+            ActivityResultContracts.OpenDocument()
         ) { uri: Uri? ->
 
             val status = findViewById<TextView>(R.id.photoStatus)
@@ -65,7 +65,6 @@ class MainActivity : AppCompatActivity() {
 
                 try {
 
-                    // Read dimensions before decoding the image.
                     val bounds = BitmapFactory.Options().apply {
                         inJustDecodeBounds = true
                     }
@@ -78,7 +77,6 @@ class MainActivity : AppCompatActivity() {
                         throw Exception("Invalid image")
                     }
 
-                    // Reduce large photos before loading into memory.
                     var sampleSize = 1
 
                     while (
@@ -189,7 +187,7 @@ class MainActivity : AppCompatActivity() {
         setupFaceLandmarkers()
 
         findViewById<Button>(R.id.choosePhoto).setOnClickListener {
-            photoPicker.launch("image/*")
+            photoPicker.launch(arrayOf("image/*"))
         }
 
         findViewById<Button>(R.id.overlayButton).setOnClickListener {
