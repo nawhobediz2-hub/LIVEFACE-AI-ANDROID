@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
@@ -17,11 +18,8 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetector
-import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
@@ -30,315 +28,401 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
-private lateinit var previewView: PreviewView
-private lateinit var faceStatus: TextView
-private lateinit var cameraExecutor: ExecutorService
-private lateinit var referenceDetector: FaceDetector
+    private lateinit var previewView: PreviewView
+    private lateinit var faceStatus: TextView
+    private lateinit var cameraExecutor: ExecutorService
 
-private var faceLandmarker: FaceLandmarker? = null
-private var referenceFaceReady = false
-private var lastTimestamp = 0L
+    private var faceLandmarker: FaceLandmarker? = null
+    private var referenceLandmarker: FaceLandmarker? = null
 
-private val photoPicker =
-    registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+    private var referenceBitmap: Bitmap? = null
+    private var referencePoints: List<Pair<Float, Float>> = emptyList()
 
-        val status = findViewById<TextView>(R.id.photoStatus)
+    private var referenceFaceReady = false
+    private var lastTimestamp = 0L
 
-        if (uri == null) {
-            status.text = "No photo selected"
-            return@registerForActivityResult
-        }
+    private val photoPicker =
+        registerForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri: Uri? ->
 
-        status.text = "Analyzing reference photo..."
+            val status = findViewById<TextView>(R.id.photoStatus)
 
-        try {
-            val image = InputImage.fromFilePath(this, uri)
+            if (uri == null) {
+                status.text = "No photo selected"
+                return@registerForActivityResult
+            }
 
-            referenceDetector.process(image)
-                .addOnSuccessListener { faces ->
-                    referenceFaceReady = faces.isNotEmpty()
+            status.text = "Extracting reference facial landmarks..."
 
-                    status.text = if (faces.isEmpty()) {
-                        "No face found. Choose another photo."
+            cameraExecutor.execute {
+                var bitmap: Bitmap? = null
+                var mpImage: MPImage? = null
+
+                try {
+                    val input = contentResolver.openInputStream(uri)
+                        ?: throw Exception("Cannot open selected photo")
+
+                    val original = input.use {
+                        BitmapFactory.decodeStream(it)
+                    } ?: throw Exception("Invalid image")
+
+                    val maxDimension = 1024
+
+                    val scale = minOf(
+                        1f,
+                        maxDimension.toFloat() /
+                            maxOf(original.width, original.height)
+                    )
+
+                    bitmap = if (scale < 1f) {
+                        Bitmap.createScaledBitmap(
+                            original,
+                            (original.width * scale).toInt(),
+                            (original.height * scale).toInt(),
+                            true
+                        )
                     } else {
-                        "Reference photo ready. ${faces.size} face(s) detected."
+                        original
                     }
-                }
-                .addOnFailureListener { error ->
+
+                    if (bitmap !== original) {
+                        original.recycle()
+                    }
+
+                    val landmarker = referenceLandmarker
+                        ?: throw Exception("Reference engine unavailable")
+
+                    mpImage = BitmapImageBuilder(bitmap).build()
+
+                    val result = landmarker.detect(mpImage)
+
+                    val faces = result.faceLandmarks()
+
+                    if (faces.isEmpty()) {
+                        throw Exception("No face found in this photo")
+                    }
+
+                    val points = faces.first().map {
+                        Pair(it.x(), it.y())
+                    }
+
+                    val oldBitmap = referenceBitmap
+
+                    referenceBitmap = bitmap
+                    referencePoints = points
+                    referenceFaceReady = true
+
+                    if (oldBitmap != null && oldBitmap !== bitmap) {
+                        oldBitmap.recycle()
+                    }
+
+                    bitmap = null
+
+                    runOnUiThread {
+                        status.text =
+                            "Reference face ready. " +
+                            "${points.size} facial landmarks stored."
+                    }
+
+                } catch (error: Exception) {
+
+                    bitmap?.recycle()
                     referenceFaceReady = false
-                    status.text =
-                        "Photo analysis failed: ${error.localizedMessage}"
+                    referencePoints = emptyList()
+
+                    runOnUiThread {
+                        status.text =
+                            "Reference analysis failed: " +
+                            error.localizedMessage
+                    }
+
+                } finally {
+                    mpImage?.close()
                 }
-
-        } catch (error: Exception) {
-            referenceFaceReady = false
-            status.text =
-                "Cannot open photo: ${error.localizedMessage}"
+            }
         }
-    }
 
-private val cameraPermission =
-    registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+    private val cameraPermission =
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                startCamera()
+            } else {
+                faceStatus.text = "Camera permission required."
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContentView(R.layout.activity_main)
+
+        previewView = findViewById(R.id.previewView)
+        faceStatus = findViewById(R.id.faceStatus)
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+
+        setupFaceLandmarkers()
+
+        findViewById<Button>(R.id.choosePhoto).setOnClickListener {
+            photoPicker.launch("image/*")
+        }
+
+        findViewById<Button>(R.id.overlayButton).setOnClickListener {
+
+            if (!Settings.canDrawOverlays(this)) {
+
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+
+            } else {
+
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, OverlayService::class.java)
+                )
+            }
+        }
+
+        if (
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
             startCamera()
         } else {
-            faceStatus.text = "Camera permission required."
+            cameraPermission.launch(Manifest.permission.CAMERA)
         }
     }
 
-override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    setContentView(R.layout.activity_main)
-
-    previewView = findViewById(R.id.previewView)
-    faceStatus = findViewById(R.id.faceStatus)
-
-    cameraExecutor = Executors.newSingleThreadExecutor()
-
-    val detectorOptions =
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(
-                FaceDetectorOptions.PERFORMANCE_MODE_FAST
-            )
-            .build()
-
-    referenceDetector =
-        FaceDetection.getClient(detectorOptions)
-
-    setupFaceLandmarker()
-
-    findViewById<Button>(R.id.choosePhoto).setOnClickListener {
-        photoPicker.launch("image/*")
-    }
-
-    findViewById<Button>(R.id.overlayButton).setOnClickListener {
-        if (!Settings.canDrawOverlays(this)) {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-            )
-        } else {
-            ContextCompat.startForegroundService(
-                this,
-                Intent(this, OverlayService::class.java)
-            )
-        }
-    }
-
-    if (
-        ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-    ) {
-        startCamera()
-    } else {
-        cameraPermission.launch(Manifest.permission.CAMERA)
-    }
-}
-
-private fun setupFaceLandmarker() {
-    try {
-        val baseOptions =
-            BaseOptions.builder()
-                .setModelAssetPath("face_landmarker.task")
-                .build()
-
-        val options =
-            FaceLandmarker.FaceLandmarkerOptions.builder()
-                .setBaseOptions(baseOptions)
-                .setRunningMode(RunningMode.VIDEO)
-                .setNumFaces(1)
-                .setOutputFaceBlendshapes(true)
-                .setOutputFacialTransformationMatrixes(true)
-                .build()
-
-        faceLandmarker =
-            FaceLandmarker.createFromOptions(this, options)
-
-        faceStatus.text = "AI facial landmark engine ready."
-
-    } catch (error: Exception) {
-        faceStatus.text =
-            "AI engine initialization failed: ${error.localizedMessage}"
-    }
-}
-
-private fun startCamera() {
-    val future = ProcessCameraProvider.getInstance(this)
-
-    future.addListener({
-        val provider = future.get()
-
-        val preview = Preview.Builder().build().also {
-            it.setSurfaceProvider(previewView.surfaceProvider)
-        }
-
-        val analysis =
-            ImageAnalysis.Builder()
-                .setBackpressureStrategy(
-                    ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
-                )
-                .setOutputImageFormat(
-                    ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888
-                )
-                .build()
-
-        analysis.setAnalyzer(cameraExecutor) { proxy ->
-            analyzeFrame(proxy)
-        }
+    private fun setupFaceLandmarkers() {
 
         try {
-            provider.unbindAll()
 
-            provider.bindToLifecycle(
-                this,
-                CameraSelector.DEFAULT_FRONT_CAMERA,
-                preview,
-                analysis
-            )
+            val baseOptions =
+                BaseOptions.builder()
+                    .setModelAssetPath("face_landmarker.task")
+                    .build()
 
-            faceStatus.text = "Starting AI face tracking..."
+            val liveOptions =
+                FaceLandmarker.FaceLandmarkerOptions.builder()
+                    .setBaseOptions(baseOptions)
+                    .setRunningMode(RunningMode.VIDEO)
+                    .setNumFaces(1)
+                    .setOutputFaceBlendshapes(true)
+                    .setOutputFacialTransformationMatrixes(true)
+                    .build()
+
+            val referenceOptions =
+                FaceLandmarker.FaceLandmarkerOptions.builder()
+                    .setBaseOptions(baseOptions)
+                    .setRunningMode(RunningMode.IMAGE)
+                    .setNumFaces(1)
+                    .setOutputFaceBlendshapes(true)
+                    .build()
+
+            faceLandmarker =
+                FaceLandmarker.createFromOptions(this, liveOptions)
+
+            referenceLandmarker =
+                FaceLandmarker.createFromOptions(this, referenceOptions)
+
+            faceStatus.text =
+                "Live and reference face engines ready."
 
         } catch (error: Exception) {
+
             faceStatus.text =
-                "Camera error: ${error.localizedMessage}"
+                "AI engine initialization failed: " +
+                error.localizedMessage
         }
+    }
 
-    }, ContextCompat.getMainExecutor(this))
-}
+    private fun startCamera() {
 
-private fun analyzeFrame(proxy: ImageProxy) {
-    var sourceBitmap: Bitmap? = null
-    var rotatedBitmap: Bitmap? = null
-    var mpImage: com.google.mediapipe.framework.image.MPImage? = null
+        val future = ProcessCameraProvider.getInstance(this)
 
-    try {
-        val landmarker = faceLandmarker
+        future.addListener({
 
-        if (landmarker == null) {
-            runOnUiThread {
-                faceStatus.text = "AI face engine is not ready."
+            val provider = future.get()
+
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
             }
-            return
-        }
 
-        sourceBitmap = Bitmap.createBitmap(
-            proxy.width,
-            proxy.height,
-            Bitmap.Config.ARGB_8888
-        )
+            val analysis =
+                ImageAnalysis.Builder()
+                    .setBackpressureStrategy(
+                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                    )
+                    .setOutputImageFormat(
+                        ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888
+                    )
+                    .build()
 
-        val buffer = proxy.planes[0].buffer
-        buffer.rewind()
-        sourceBitmap.copyPixelsFromBuffer(buffer)
+            analysis.setAnalyzer(cameraExecutor) { proxy ->
+                analyzeFrame(proxy)
+            }
 
-        val matrix = Matrix().apply {
-            postRotate(
-                proxy.imageInfo.rotationDegrees.toFloat()
+            try {
+
+                provider.unbindAll()
+
+                provider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    preview,
+                    analysis
+                )
+
+                faceStatus.text = "Starting live face tracking..."
+
+            } catch (error: Exception) {
+
+                faceStatus.text =
+                    "Camera error: ${error.localizedMessage}"
+            }
+
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun analyzeFrame(proxy: ImageProxy) {
+
+        var sourceBitmap: Bitmap? = null
+        var rotatedBitmap: Bitmap? = null
+        var mpImage: MPImage? = null
+
+        try {
+
+            val landmarker = faceLandmarker ?: return
+
+            sourceBitmap = Bitmap.createBitmap(
+                proxy.width,
+                proxy.height,
+                Bitmap.Config.ARGB_8888
             )
-        }
 
-        rotatedBitmap = Bitmap.createBitmap(
-            sourceBitmap,
-            0,
-            0,
-            sourceBitmap.width,
-            sourceBitmap.height,
-            matrix,
-            true
-        )
+            val buffer = proxy.planes[0].buffer
+            buffer.rewind()
 
-        mpImage = BitmapImageBuilder(rotatedBitmap).build()
+            sourceBitmap.copyPixelsFromBuffer(buffer)
 
-        val timestamp =
-            SystemClock.uptimeMillis().coerceAtLeast(lastTimestamp + 1)
-
-        lastTimestamp = timestamp
-
-        val result =
-            landmarker.detectForVideo(mpImage, timestamp)
-
-        val faces = result.faceLandmarks()
-
-        if (faces.isEmpty()) {
-            runOnUiThread {
-                faceStatus.text = "No face detected."
+            val matrix = Matrix().apply {
+                postRotate(
+                    proxy.imageInfo.rotationDegrees.toFloat()
+                )
             }
-        } else {
-            val landmarkCount = faces.first().size
 
-            val blendshapes =
-                result.faceBlendshapes().orElse(emptyList())
+            rotatedBitmap = Bitmap.createBitmap(
+                sourceBitmap,
+                0,
+                0,
+                sourceBitmap.width,
+                sourceBitmap.height,
+                matrix,
+                true
+            )
 
-            val jawOpen =
-                blendshapes.firstOrNull()
-                    ?.firstOrNull {
-                        it.categoryName() == "jawOpen"
-                    }
-                    ?.score()
+            mpImage = BitmapImageBuilder(rotatedBitmap).build()
 
-            val jawText = jawOpen?.let {
-                "${(it * 100).toInt()}%"
-            } ?: "Unavailable"
+            val timestamp =
+                SystemClock.uptimeMillis()
+                    .coerceAtLeast(lastTimestamp + 1)
 
-            val referenceStatus =
-                if (referenceFaceReady) {
-                    "Reference photo loaded"
-                } else {
-                    "No reference photo loaded"
+            lastTimestamp = timestamp
+
+            val result =
+                landmarker.detectForVideo(mpImage, timestamp)
+
+            val faces = result.faceLandmarks()
+
+            if (faces.isEmpty()) {
+
+                runOnUiThread {
+                    faceStatus.text = "No live face detected."
                 }
 
-            runOnUiThread {
-                faceStatus.text = """
-                    LIVE AI FACE LANDMARK TRACKING
+            } else {
 
-                    $referenceStatus
+                val landmarkCount = faces.first().size
 
-                    Faces detected: ${faces.size}
+                val blendshapes =
+                    result.faceBlendshapes().orElse(emptyList())
 
-                    3D facial landmarks: $landmarkCount
+                val jawOpen =
+                    blendshapes.firstOrNull()
+                        ?.firstOrNull {
+                            it.categoryName() == "jawOpen"
+                        }
+                        ?.score()
 
-                    Facial expression tracking: Active
+                val jawText = jawOpen?.let {
+                    "${(it * 100).toInt()}%"
+                } ?: "Unavailable"
 
-                    Mouth opening: $jawText
+                val referenceStatus =
+                    if (referenceFaceReady) {
+                        "Reference face: ${referencePoints.size} points stored"
+                    } else {
+                        "Choose a reference photo"
+                    }
 
-                    Face transformation data: Available
-                """.trimIndent()
+                runOnUiThread {
+
+                    faceStatus.text = """
+                        LIVE FACE TRACKING
+
+                        $referenceStatus
+
+                        Live landmarks: $landmarkCount
+
+                        Expression tracking: Active
+
+                        Mouth opening: $jawText
+
+                        Face transformation data: Available
+                    """.trimIndent()
+                }
             }
+
+        } catch (error: Exception) {
+
+            runOnUiThread {
+                faceStatus.text =
+                    "Tracking error: ${error.localizedMessage}"
+            }
+
+        } finally {
+
+            mpImage?.close()
+
+            rotatedBitmap?.let {
+                if (it !== sourceBitmap) it.recycle()
+            }
+
+            sourceBitmap?.recycle()
+            proxy.close()
         }
-
-    } catch (error: Exception) {
-        runOnUiThread {
-            faceStatus.text =
-                "Face tracking error: ${error.localizedMessage}"
-        }
-
-    } finally {
-        mpImage?.close()
-
-        rotatedBitmap?.let {
-            if (it !== sourceBitmap) it.recycle()
-        }
-
-        sourceBitmap?.recycle()
-        proxy.close()
     }
-}
 
-override fun onDestroy() {
-    super.onDestroy()
+    override fun onDestroy() {
 
-    faceLandmarker?.close()
-    referenceDetector.close()
+        faceLandmarker?.close()
+        referenceLandmarker?.close()
 
-    if (::cameraExecutor.isInitialized) {
-        cameraExecutor.shutdown()
+        referenceBitmap?.recycle()
+
+        if (::cameraExecutor.isInitialized) {
+            cameraExecutor.shutdown()
+        }
+
+        super.onDestroy()
     }
-}
-
 }
