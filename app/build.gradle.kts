@@ -38,5 +38,5 @@ dependencies {
 
     implementation("com.google.mlkit:face-detection:16.1.7")
 
-implementation("com.google.mediapipe:tasks-vision:1.0.0")
+implementation("com.google.mediapipe:tasks-vision:1.1.1")
 }
