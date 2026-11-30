@@ -30,9 +30,36 @@ class MainActivity : AppCompatActivity() {
 
     private val photoPicker =
     registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        findViewById<TextView>(R.id.photoStatus).text =
-            if (uri != null) "Reference photo selected"
-            else "No photo selected"
+
+        if (uri == null) {
+            findViewById<TextView>(R.id.photoStatus).text =
+                "No photo selected"
+            return@registerForActivityResult
+        }
+
+        val status = findViewById<TextView>(R.id.photoStatus)
+        status.text = "Analyzing reference photo..."
+
+        try {
+            val image = InputImage.fromFilePath(this, uri)
+
+            faceDetector.process(image)
+                .addOnSuccessListener { faces ->
+                    status.text = if (faces.isEmpty()) {
+                        "No face found. Choose another photo."
+                    } else {
+                        "Reference photo ready: ${faces.size} face(s) detected."
+                    }
+                }
+                .addOnFailureListener { error ->
+                    status.text =
+                        "Photo analysis failed: ${error.localizedMessage}"
+                }
+
+        } catch (error: Exception) {
+            status.text =
+                "Cannot open photo: ${error.localizedMessage}"
+        }
     }
         
 
