@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.LiveFaceAI" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#3949AB</item>
+        <item name="colorPrimaryVariant">#283593</item>
+        <item name="colorSecondary">#00ACC1</item>
+    </style>
+</resources>
