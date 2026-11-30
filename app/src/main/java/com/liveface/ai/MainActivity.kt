@@ -10,26 +10,35 @@ import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
+import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
+    private lateinit var faceStatus: TextView
+    private lateinit var cameraExecutor: ExecutorService
+    private lateinit var faceDetector: FaceDetector
 
     private val photoPicker =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
             findViewById<TextView>(R.id.photoStatus).text =
-                if (uri != null) "Reference photo selected"
+                if (uri != null) "Reference photo selected (face swap not active yet)"
                 else "No photo selected"
         }
 
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
+            else faceStatus.text = "Camera permission required."
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,6 +46,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.previewView)
+        faceStatus = findViewById(R.id.faceStatus)
+        cameraExecutor = Executors.newSingleThreadExecutor()
+
+        val options = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .enableTracking()
+            .build()
+
+        faceDetector = FaceDetection.getClient(options)
 
         findViewById<Button>(R.id.choosePhoto).setOnClickListener {
             photoPicker.launch("image/*")
@@ -70,31 +88,81 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
-        val cameraProviderFuture =
-            ProcessCameraProvider.getInstance(this)
+        val future = ProcessCameraProvider.getInstance(this)
 
-        cameraProviderFuture.addListener({
-
-            val cameraProvider = cameraProviderFuture.get()
+        future.addListener({
+            val provider = future.get()
 
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
-            try {
-                cameraProvider.unbindAll()
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(
+                    ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                )
+                .build()
 
-                cameraProvider.bindToLifecycle(
+            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                detectFaces(imageProxy)
+            }
+
+            try {
+                provider.unbindAll()
+                provider.bindToLifecycle(
                     this,
                     CameraSelector.DEFAULT_FRONT_CAMERA,
-                    preview
+                    preview,
+                    analysis
                 )
-
+                faceStatus.text = "Face detector starting..."
             } catch (e: Exception) {
-                findViewById<TextView>(R.id.photoStatus).text =
-                    "Camera error: ${e.message}"
+                faceStatus.text = "Camera error: ${e.localizedMessage}"
             }
 
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun detectFaces(proxy: ImageProxy) {
+        val mediaImage = proxy.image
+
+        if (mediaImage == null) {
+            proxy.close()
+            return
+        }
+
+        val input = InputImage.fromMediaImage(
+            mediaImage,
+            proxy.imageInfo.rotationDegrees
+        )
+
+        faceDetector.process(input)
+            .addOnSuccessListener { faces ->
+                runOnUiThread {
+                    faceStatus.text = if (faces.isEmpty()) {
+                        "No face detected. Position your face in the camera."
+                    } else {
+                        val face = faces.first()
+                        "Detected ${faces.size} face(s) • " +
+                            "Face size: ${face.boundingBox.width()} × " +
+                            "${face.boundingBox.height()} • Tracking: " +
+                            "${face.trackingId ?: "Active"}"
+                    }
+                }
+            }
+            .addOnFailureListener {
+                runOnUiThread {
+                    faceStatus.text = "Detection error: ${it.localizedMessage}"
+                }
+            }
+            .addOnCompleteListener {
+                proxy.close()
+            }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::faceDetector.isInitialized) faceDetector.close()
+        if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
     }
 }
