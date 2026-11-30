@@ -95,7 +95,7 @@ class MainActivity : AppCompatActivity() {
 
                     bitmap = contentResolver.openInputStream(uri)?.use {
                         BitmapFactory.decodeStream(it, null, options)
-                    } ?: throw Exception("Could not load photo")
+                    }?: throw Exception("Cannot read selected photo. URI=$uri, scheme=${uri.scheme}, authority=${uri.authority}")
 
                     val landmarker = referenceLandmarker
                         ?: throw Exception("Reference engine unavailable")
